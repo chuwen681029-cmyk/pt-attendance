@@ -910,7 +910,11 @@
           '<td>' + (s.violation && s.violation.owed > 0 ? '<span class="chip warn">' + s.violation.owed + 'h</span>' : '—') +
           (s.violation && s.violation.absentCount ? '<br><span class="muted">曠職 ' + s.violation.absentCount + ' 次</span>' : '') + '</td></tr>';
       }).join('');
-      const anomalies = r.anomalies.map(a => '<tr><td>' + esc(a.date.slice(5)) + '</td><td>' + esc(a.name) + '</td><td><span class="chip warn">' + esc(a.type) + '</span></td><td>' + esc(a.note) + '</td></tr>').join('');
+      const anomalies = r.anomalies.map(a => {
+        const off = /已撤銷|改為|已補/.test(a.status || '');     // 已撤銷、改為忘簽到、已補登／補簽 → 灰色並標示狀態
+        return '<tr' + (off ? ' style="color:var(--muted)"' : '') + '><td>' + esc(a.date.slice(5)) + '</td><td>' + esc(a.name) + '</td><td><span class="chip ' + (off ? 'gray' : 'warn') + '"' + (off ? ' style="text-decoration:line-through"' : '') + '>' + esc(a.type) + '</span>' +
+          (off ? '<br><span class="chip gray">' + esc(a.status.replace(/（.*$/, '')) + '</span>' : '') + '</td><td>' + esc(a.note) + '</td></tr>';
+      }).join('');
       const pend = r.pending.map(l => '<li>' + esc(l.student) + '　' + esc(l.type) + ' ' + esc(l.startDate) + '（' + l.hours + 'h）— 待 <b>' + esc((l.waiting && l.waiting.length) ? l.waiting.join('、') : l.step) + '</b>' + (l.activities ? '<br><span class="muted">學術活動：' + esc(l.activities) + '（核准後建立補救教學）</span>' : '') + '</li>').join('');
       const proof = r.missingProof.map(l => '<li>' + esc(l.student) + '　' + esc(l.type) + ' ' + esc(l.startDate) + '</li>').join('');
       h('<div class="card"><h3>今日（' + esc(r.today) + '）' + (r.working ? '' : '<span class="chip gray">非上班日</span>') + '</h3>' +
