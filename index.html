@@ -85,8 +85,15 @@
   const ME_KEY = 'pt_me_cache_v2';
   let tokenResolve; const tokenReady = new Promise(r => { tokenResolve = r; });
   let freshResolve; const freshReady = new Promise(r => { freshResolve = r; });
-  let firstTab = '', userActed = false;
+  let firstTab = '', userActed = false, PREFETCH = {}, meDone = false;
+  /** 第一個分頁的資料：開啟時已跟個人資料一起取回就直接用，否則再向伺服器要 */
+  async function firstFetch(action) {
+    if (!meDone) await freshReady;
+    if (PREFETCH[action]) { const r = PREFETCH[action]; delete PREFETCH[action]; return r; }
+    return api(action);
+  }
   const taipeiToday = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+  const addDaysStr = (ymd, n) => new Date(Date.parse(ymd + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
   function readMeCache() { try { return JSON.parse(localStorage.getItem(ME_KEY) || 'null'); } catch (e) { return null; } }
   function writeMeCache(m) { try { m && m.bound ? localStorage.setItem(ME_KEY, JSON.stringify(m)) : localStorage.removeItem(ME_KEY); } catch (e) { /* 忽略 */ } }
   function liffSdkReady() {
@@ -144,23 +151,30 @@
   async function boot() {
     const p = new URLSearchParams(location.search);
     const cached = readMeCache();
-    const early = !!(cached && cached.bound && cached.meta && cached.meta.today === taipeiToday());
-    if (early) { ME = Object.assign({}, cached, { _stale: true }); showApp(p, true); }
+    // 上次的資料（7 天內）先顯示；跨日時清掉今日打卡，避免顯示昨天的紀錄
+    const early = !!(cached && cached.bound && cached.meta && cached.meta.today && cached.meta.today >= addDaysStr(taipeiToday(), -7));
+    if (early) {
+      ME = Object.assign({}, cached, { _stale: true });
+      if (cached.meta.today !== taipeiToday()) { ME.todayPunches = []; ME.meta = Object.assign({}, cached.meta, { today: taipeiToday() }); }
+      showApp(p, true);
+    }
     try {
       await liffSdkReady();
       await liff.init({ liffId: CFG.LIFF_ID });
       if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
       idToken = liff.getIDToken();
       tokenResolve();
-      const fresh = await api('me');
+      const view = p.get('view');
+      const fresh = await api('me', { prefetch: view === 'approve' || view === 'overview' ? view : 'auto' });
+      PREFETCH = fresh.prefetch || {}; delete fresh.prefetch;
       writeMeCache(fresh);
-      if (!fresh.bound) { ME = fresh; freshResolve(); return renderBind(); }
+      if (!fresh.bound) { ME = fresh; meDone = true; freshResolve(); return renderBind(); }
       const sameUser = early && cached.profile && fresh.profile && cached.profile.id === fresh.profile.id;
       if (sameUser && ME && ME.todayPunches) {      // 開啟時剛打的卡可能比背景資料晚寫入 → 合併，避免畫面少一筆
         const k = x => x.time + '|' + x.type, have = new Set((fresh.todayPunches || []).map(k));
         fresh.todayPunches = (fresh.todayPunches || []).concat(ME.todayPunches.filter(x => !have.has(k(x))));
       }
-      ME = fresh; freshResolve();
+      ME = fresh; meDone = true; freshResolve();
       if (!early || !sameUser) return showApp(p, false);
       // 同一人：只更新名稱、導覽列徽章；打卡頁（用到今日打卡紀錄）在使用者還沒操作時重畫
       document.getElementById('who').textContent = ME.profile.name + '（' + ME.profile.roles.join('、') + '）';
@@ -168,6 +182,7 @@
       $nav.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.tab === currentTab));
       if (!userActed && currentTab === 'punch') renderTab('punch');   // 其他分頁本來就向伺服器抓最新資料，不重抓
     } catch (e) {
+      meDone = true; freshResolve();
       if (early && userActed) return toast(e.message, 'bad');
       h('<div class="card"><h3>無法載入</h3><p>' + esc(e.message) + '</p><button onclick="location.reload()">重新載入</button></div>');
     }
@@ -809,7 +824,7 @@
   async function renderApprove() {
     loading('讀取待簽核假單…');
     try {
-      const r = await api('pending');
+      const r = await firstFetch('pending');
       const duties = r.duties || [], pdcas = r.pdcas || [], rems = r.remedials || [], fixes = r.fixes || [];
       ME.pendingCount = r.leaves.length + duties.length + pdcas.length + rems.length + fixes.length; buildNav(); $nav.querySelector('[data-tab="approve"]').classList.add('on');
       if (!r.leaves.length && !duties.length && !pdcas.length && !rems.length && !fixes.length) return h('<div class="center">目前沒有待您簽核的項目 👍</div>');
@@ -894,19 +909,33 @@
   }
 
   /* ---------- 管理總覽 ---------- */
+  const OV_KEY = 'pt_ov_v1';
   async function renderOverview() {
-    loading('讀取總覽…');
+    // 先顯示今天稍早的總覽（同一位老師、同一天），背景再更新；舊資料畫面上的按鈕暫時停用
+    let shown = false;
     try {
-      const r = await api('overview');
+      const c = JSON.parse(localStorage.getItem(OV_KEY) || 'null');
+      if (c && c.uid === ME.profile.id && c.data && c.data.today === taipeiToday()) { drawOverview(c.data, c.at); shown = true; }
+    } catch (e) { /* 忽略 */ }
+    if (!shown) loading('讀取總覽…');
+    try {
+      const r = await firstFetch('overview');
+      if (currentTab !== 'overview') return;
+      try { localStorage.setItem(OV_KEY, JSON.stringify({ uid: ME.profile.id, at: new Date(Date.now() + 8 * 3600e3).toISOString().slice(11, 16), data: r })); } catch (e) { /* 忽略 */ }
+      drawOverview(r, '');
+    } catch (e) { if (shown) toast(e.message, 'bad'); else h('<div class="notice bad">' + esc(e.message) + '</div>'); }
+  }
+  function drawOverview(r, staleAt) {
+    {
       cache.students = r.students;
       const rows = r.students.map(s => {
-        const today = s.leaveSlots >= 4 ? '<span class="chip gray">全日假</span>' :
+        const today = s.leaveSlots >= 8 ? '<span class="chip gray">全日假</span>' :
           (s.inTime ? esc(s.inTime) + (s.inVerdict === '遲到' ? ' <span class="chip warn">遲到</span>' : '') : '<span class="muted">未簽到</span>') +
           (s.outTime ? '<br>' + esc(s.outTime) + (s.outVerdict === '早退' ? ' <span class="chip warn">早退</span>' : '') : '') +
-          (s.leaveSlots ? '<br><span class="chip gray">請假 ' + s.leaveSlots * 2 + 'h</span>' : '');
+          (s.leaveSlots ? '<br><span class="chip gray">請假 ' + s.leaveSlots + 'h</span>' : '');
         return '<tr><td><b>' + esc(s.name) + '</b></td><td>' + today + '</td>' +
           '<td>' + s.summary.totalLeaveHours + 'h' + (s.summary.warnTotal ? ' <span class="chip bad">≥3天</span>' : '') + '</td>' +
-          '<td style="color:' + (s.summary.balance < 0 ? 'var(--bad)' : 'inherit') + '">' + s.summary.balance + 'h</td>' +
+          '<td style="color:' + (s.summary.balance < 0 ? 'var(--bad)' : 'inherit') + '">' + (s.summary.balance < 0 ? '請假需補 ' + (-s.summary.balance) + 'h' : s.summary.balance + 'h') + '</td>' +
           '<td>' + (s.violation && s.violation.owed > 0 ? '<span class="chip warn">' + s.violation.owed + 'h</span>' : '—') +
           (s.violation && s.violation.absentCount ? '<br><span class="muted">曠職 ' + s.violation.absentCount + ' 次</span>' : '') + '</td></tr>';
       }).join('');
@@ -931,8 +960,13 @@
           '</ul>' : '<p class="muted">無</p>') + '</div>' +
         '<div class="card"><h3>近 14 天差勤異常</h3>' + (anomalies ? '<div class="tablewrap"><table><tr><th>日期</th><th>學生</th><th>類型</th><th>說明</th></tr>' + anomalies + '</table></div>' : '<p class="muted">無</p>') + '</div>' +
         (r.isAdmin ? exportCardHtml(r) : ''));
+      if (staleAt) {
+        $main.insertAdjacentHTML('afterbegin', '<div class="notice info">顯示 ' + esc(staleAt) + ' 的資料，正在更新…</div>');
+        $main.querySelectorAll('button,input,select').forEach(x => { x.disabled = true; });
+        return;
+      }
       bindAbsence(); bindExport();
-    } catch (e) { h('<div class="notice bad">' + esc(e.message) + '</div>'); }
+    }
   }
 
   /* ---------- 曠職認定（差勤負責老師）與違規紀錄單匯出 ---------- */
